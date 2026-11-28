@@ -20,6 +20,16 @@ run_id=$(cat "$LOGS/xgen.0.stdout" "$LOGS/xgen.0.stderr" | grep -o "run_id=run-[
 i=0
 while [ "$rc" = 30 ] && [ -n "$run_id" ] && [ "$i" -lt "$RESUMES" ]; do
   i=$((i + 1))
+  # A transport-unknown model call is a durable recovery boundary: inspect it, discard the
+  # exact call (as a user would with `xgen recover`), then resume. Effect recovery is left alone.
+  report=$("$BIN/xgen" recover "$run_id" 2>>"$LOGS/xgen.recover.log")
+  echo "$report" >>"$LOGS/xgen.recover.log"
+  case "$report" in *'"effect_recovery_required":true'*) break ;; esac
+  call=$(echo "$report" | grep -o '"active_call":{"call_id":"[^"]*","status":{"status":"unknown"' | grep -o 'model-call-[0-9a-f]*')
+  head=$(echo "$report" | grep -o '"journal_head_digest":"[^"]*"' | cut -d'"' -f4)
+  [ -n "$call" ] && [ -n "$head" ] || break
+  "$BIN/xgen" recover "$run_id" --discard-model-call "$call" --expected-journal-head "$head" \
+    >>"$LOGS/xgen.recover.log" 2>&1 || break
   "$BIN/xgen" resume "${COMMON[@]}" "$run_id" >"$LOGS/xgen.$i.stdout" 2>"$LOGS/xgen.$i.stderr"
   rc=$?
   echo "attempt=$i rc=$rc" >>"$LOGS/xgen.exits"
