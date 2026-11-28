@@ -51,7 +51,8 @@ def docker_subnets():
 
 
 class Agy:
-    def __init__(self, executable, model, timeout):
+    def __init__(self, executable, model, timeout, tolerated=()):
+        self.tolerated = set(tolerated)
         self.executable = executable
         self.model = model
         self.timeout = timeout
@@ -91,6 +92,11 @@ class Agy:
         tools = [e for e in events
                  if (e.get("step_update") or {}).get("step_type") == "tool"
                  or (e.get("step_update") or {}).get("tool_info")]
+        names = {(e["step_update"].get("tool_name")
+                  or (e["step_update"].get("tool_info") or {}).get("name")) for e in tools}
+        tolerated = bool(tools) and names <= self.tolerated
+        if tolerated:
+            tools = []
         finals = [e for e in events if e.get("event") == "result"]
         if done.returncode != 0 or len(finals) != 1 or tools \
                 or finals[0]["result"].get("status") != "SUCCESS":
@@ -102,7 +108,8 @@ class Agy:
                 "final_response": (finals[0]["result"].get("response") or "")[:4000]
                 if finals else None}))
         result = finals[0]["result"]
-        return prompt, result["response"], usage(result.get("usage") or {})
+        return prompt, result["response"], usage(result.get("usage") or {}), \
+            sorted(names) if tolerated else []
 
 
 def usage(raw):
@@ -171,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": {"message": "unknown model",
                                               "type": "invalid_request_error"}})
         try:
-            prompt, content, used = self.agy.complete(body.get("messages") or [])
+            prompt, content, used, tolerated = self.agy.complete(body.get("messages") or [])
         except Exception as error:  # noqa: BLE001 - recorded, surfaced as 502
             record.update(error=str(error), seconds=round(time.time() - started, 2))
             self.write(record)
@@ -184,6 +191,7 @@ class Handler(BaseHTTPRequestHandler):
         if used:
             envelope["usage"] = used
         record.update(prompt_chars=len(prompt), response=content, usage=used,
+                      tolerated_tools=tolerated,
                       seconds=round(time.time() - started, 2))
         self.write(record)
         self.reply(200, envelope)
@@ -191,7 +199,8 @@ class Handler(BaseHTTPRequestHandler):
     def write(self, record):
         path = self.log_dir / f"{int(record['started'])}-{record['n']:06d}.json"
         path.write_text(json.dumps(record, ensure_ascii=False))
-        summary = {k: record.get(k) for k in ("n", "client", "seconds", "usage", "error")}
+        summary = {k: record.get(k)
+                   for k in ("n", "client", "seconds", "usage", "tolerated_tools", "error")}
         print(json.dumps(summary), flush=True)
 
 
@@ -202,8 +211,14 @@ def main():
     parser.add_argument("--agy", default=str(Path.home() / ".local/bin/agy"))
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--log-dir", default="/tmp/hb/bridge")
+    # Case-specific workaround (agy only): agy's built-in manage_task sometimes runs despite
+    # the planner-only agent and deny list, while the final response is still valid. Off by
+    # default so the bridge stays as strict as xgen's agy transport. Remove once agy can deny
+    # it or xgen's transport decides how to treat it.
+    parser.add_argument("--tolerate-tool", action="append", default=[],
+                        help="accept a response whose only agy tool steps are these tools")
     args = parser.parse_args()
-    Handler.agy = Agy(args.agy, args.model, args.timeout)
+    Handler.agy = Agy(args.agy, args.model, args.timeout, args.tolerate_tool)
     Handler.log_dir = Path(args.log_dir)
     Handler.log_dir.mkdir(parents=True, exist_ok=True)
     Handler.subnets = docker_subnets()
