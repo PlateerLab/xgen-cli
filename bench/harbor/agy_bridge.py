@@ -31,6 +31,15 @@ CLOSING = (
     "Return exactly one JSON object as instructed. No Markdown fences or commentary. "
     "Never call your own tools or access the environment."
 )
+# Same bound as xgen's agy transport (prompt_limit on Unix), which rejects larger prompts
+# as request_too_large; agy's -p argument cannot exceed the 128 KiB per-argument OS limit.
+PROMPT_LIMIT = 100_000
+
+
+class TooLarge(Exception):
+    pass
+
+
 KEEP_ENV = (
     "PATH", "HOME", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
     "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
@@ -81,6 +90,8 @@ class Agy:
         rest = "\n".join(m["content"] for m in messages if m.get("role") != "system")
         prompt = (f"HOST SYSTEM INSTRUCTIONS:\n{system}\n"
                   f"HOST REQUEST AND OBSERVATIONS:\n{rest}\n{CLOSING}")
+        if len(prompt.encode()) > PROMPT_LIMIT:
+            raise TooLarge(len(prompt.encode()))
         command = [self.executable, "--settings", str(self.settings),
                    "--agent", "xgen-planner-only", "--model", self.model,
                    "--disable-slash-commands", "--output-format", "stream-json",
@@ -179,6 +190,11 @@ class Handler(BaseHTTPRequestHandler):
                                               "type": "invalid_request_error"}})
         try:
             prompt, content, used, tolerated = self.agy.complete(body.get("messages") or [])
+        except TooLarge as error:
+            record.update(error=f"request_too_large {error}", seconds=0)
+            self.write(record)
+            return self.reply(413, {"error": {"message": "prompt too large",
+                                              "type": "request_too_large"}})
         except Exception as error:  # noqa: BLE001 - recorded, surfaced as 502
             record.update(error=str(error), seconds=round(time.time() - started, 2))
             self.write(record)
