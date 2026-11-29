@@ -145,10 +145,15 @@ impl PlannerPort for Planner {
         let mut completed = BTreeMap::new();
         for output in request.context().tool_outputs() {
             completed.insert(
-                output.output()["operation"].as_str().unwrap().to_owned(),
+                output.output().expect("probe outputs are not elided")["operation"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
                 output.step_id().to_owned(),
             );
-            if let Some(next) = output.output()["value"].get("next") {
+            if let Some(next) =
+                output.output().expect("probe outputs are not elided")["value"].get("next")
+            {
                 visible.extend(
                     serde_json::from_value::<Vec<Operation>>(next.clone())
                         .map_err(|_| PlannerPortFailure::Unavailable)?,

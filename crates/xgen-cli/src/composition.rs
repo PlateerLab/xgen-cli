@@ -2210,6 +2210,13 @@ impl PlannerPort for LocalPlanner {
         }
     }
 
+    fn max_context_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Remote(planner) => planner.max_context_bytes(),
+            Self::Disabled { .. } => None,
+        }
+    }
+
     fn request_profile_digest(&self) -> &str {
         match self {
             Self::Remote(planner) => planner.request_profile_digest(),
@@ -2589,12 +2596,36 @@ fn remote_planner(
         let spec = crate::agy::Spec::parse(base_url).map_err(|()| PublicRunError::Configuration)?;
         let mut transport = crate::agy::Transport::new(spec, config.model(), limits.timeout())
             .map_err(|()| PublicRunError::Configuration)?;
-        return Ok(OpenAiPlanner::with_external_transport(
-            config,
-            move |body, limit| transport.send(body, limit),
-        ));
+        return Ok(
+            OpenAiPlanner::with_external_transport(config, move |body, limit| {
+                transport.send(body, limit)
+            })
+            .with_prompt_byte_limit(crate::agy::prompt_limit()),
+        );
     }
-    OpenAiPlanner::new(config, credential).map_err(map_provider_config)
+    let planner = OpenAiPlanner::new(config, credential).map_err(map_provider_config)?;
+    Ok(match http_prompt_byte_limit()? {
+        Some(limit) => planner.with_prompt_byte_limit(limit),
+        None => planner,
+    })
+}
+
+/// Smallest and largest whole-prompt limit `XGEN_OPENAI_MAX_PROMPT_BYTES` accepts.
+const MIN_PROMPT_BYTE_LIMIT: usize = 16 * 1024;
+const MAX_PROMPT_BYTE_LIMIT: usize = 1024 * 1024;
+
+/// Optional whole-prompt limit for an HTTP model whose context window is smaller than the Run's
+/// context budget, such as a local model served with a short context (ADR-0097). It only bounds
+/// the planning context the runtime builds; requests under it are unchanged.
+fn http_prompt_byte_limit() -> Result<Option<usize>, PublicRunError> {
+    let Some(raw) = std::env::var_os("XGEN_OPENAI_MAX_PROMPT_BYTES") else {
+        return Ok(None);
+    };
+    raw.to_str()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| (MIN_PROMPT_BYTE_LIMIT..=MAX_PROMPT_BYTE_LIMIT).contains(value))
+        .map(Some)
+        .ok_or(PublicRunError::Configuration)
 }
 
 fn map_provider_config(_error: OpenAiPlannerConfigError) -> PublicRunError {

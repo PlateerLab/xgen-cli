@@ -40,6 +40,13 @@ const MAX_PLANNING_DEFINITION_BYTES: usize = 256 * 1024;
 const MAX_PLANNING_STEP_BYTES: usize = 64 * 1024;
 /// Larger arguments, such as patch bodies, stay out of the planning context (ADR-0065).
 /// Fixed `supersededMeaning` beside an observation whose output was withheld (ADR-0069).
+const ELIDED_OUTPUT_MEANING: &str = "This output was omitted to fit the request limit. Run an \
+equivalent read again if you need its current content.";
+/// The most recent outputs are never elided: they are what the next decision usually needs.
+const ELISION_KEEP_RECENT: usize = 3;
+/// Elision grows in steps of a quarter of the budget, so the elided prefix, and with it the
+/// provider prefix cache (ADR-0036), stays the same over several calls (ADR-0097).
+const ELISION_STEP_DIVISOR: usize = 4;
 const SUPERSEDED_OUTPUT_MEANING: &str = "A later completed Step changed a resource this observation \
      covered, so this output may no longer match the current state.";
 const MAX_PLANNING_STEP_ARGUMENT_BYTES: usize = 2 * 1024;
@@ -238,13 +245,19 @@ pub struct PlanningToolOutput {
     output_digest: String,
     receipt_digest: String,
     canonical_size_bytes: u64,
-    output: Value,
+    /// Absent only when the output was elided to fit the request limit (ADR-0097).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<Value>,
     /// The first later completed Step that changed a resource this observation covered (ADR-0069).
     /// The output stays: unchanged parts of a broad observation remain the planner's only record.
     #[serde(skip_serializing_if = "Option::is_none")]
     superseded_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     superseded_meaning: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    elided: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elided_meaning: Option<&'static str>,
 }
 
 impl PlanningToolOutput {
@@ -278,9 +291,15 @@ impl PlanningToolOutput {
         self.canonical_size_bytes
     }
 
+    /// The observation, or `None` when it was elided to fit the request limit (ADR-0097).
     #[must_use]
-    pub const fn output(&self) -> &Value {
-        &self.output
+    pub const fn output(&self) -> Option<&Value> {
+        self.output.as_ref()
+    }
+
+    #[must_use]
+    pub const fn elided(&self) -> bool {
+        self.elided
     }
 
     #[must_use]
@@ -302,6 +321,8 @@ impl fmt::Debug for PlanningToolOutput {
             .field("output", &"<redacted>")
             .field("superseded_by", &self.superseded_by)
             .field("superseded_meaning", &self.superseded_meaning)
+            .field("elided", &self.elided)
+            .field("elided_meaning", &self.elided_meaning)
             .finish()
     }
 }
@@ -924,6 +945,13 @@ pub trait PlannerPort {
     /// responses, errors, and credentials must never be embedded or ad hoc hashed into this value.
     fn request_profile_digest(&self) -> &str;
 
+    /// Largest canonical planning context this port can carry in one request, when its
+    /// transport limit is lower than the Run's context budget (ADR-0097). `None` keeps the
+    /// manifest budget alone.
+    fn max_context_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Return one proposal without executing tools or changing the Run store.
     ///
     /// # Errors
@@ -1461,6 +1489,7 @@ impl AgentLoop {
             capabilities,
             &self.planning_constraints,
             &loop_state.budget,
+            planner.max_context_bytes(),
         ) {
             Ok(context) => context,
             Err(ContextBuildError::BudgetExceeded) => {
@@ -2408,11 +2437,13 @@ fn build_planning_tool_outputs(
             output_digest: output.output_digest().to_owned(),
             receipt_digest: receipt_digest.to_owned(),
             canonical_size_bytes: output.canonical_size_bytes(),
-            output: output.output().clone(),
+            output: Some(output.output().clone()),
             superseded_by: superseded_outputs.get(step_id).cloned(),
             superseded_meaning: superseded_outputs
                 .contains_key(step_id)
                 .then_some(SUPERSEDED_OUTPUT_MEANING),
+            elided: false,
+            elided_meaning: None,
         });
     }
     if seen.len() != expected_count {
@@ -2443,6 +2474,7 @@ fn build_context(
         registry,
         planning_constraints,
         budget,
+        None,
     )
 }
 
@@ -2621,6 +2653,32 @@ where
     superseded
 }
 
+/// Replace the bodies of the oldest outputs with a fixed stub until at least `overflow` bytes,
+/// rounded up to a quarter of the budget, are saved (ADR-0097). Only a context that would not
+/// fit is changed; journal records and Receipts keep every output.
+fn elide_oldest_outputs(
+    outputs: &mut [PlanningToolOutput],
+    overflow: usize,
+    maximum_size: usize,
+) -> Result<(), ContextBuildError> {
+    let step = (maximum_size / ELISION_STEP_DIVISOR).max(1);
+    let target = overflow.div_ceil(step).saturating_mul(step);
+    let eligible = outputs.len().saturating_sub(ELISION_KEEP_RECENT);
+    let mut saved = 0_usize;
+    for output in outputs.iter_mut().take(eligible) {
+        if saved >= target {
+            break;
+        }
+        let before = canonical_size(&*output).map_err(|_| ContextBuildError::Canonicalization)?;
+        output.output = None;
+        output.elided = true;
+        output.elided_meaning = Some(ELIDED_OUTPUT_MEANING);
+        let after = canonical_size(&*output).map_err(|_| ContextBuildError::Canonicalization)?;
+        saved = saved.saturating_add(before.saturating_sub(after));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_context_ordered(
     state: &RunState,
@@ -2633,6 +2691,7 @@ fn build_context_ordered(
     registry: &CapabilityRegistry,
     planning_constraints: &[PlanningConstraint],
     budget: &AgentLoopBudget,
+    port_limit: Option<u64>,
 ) -> Result<PlanningContext, ContextBuildError> {
     if !planning_context_preflight(state, registry) {
         return Err(ContextBuildError::InputLimitExceeded);
@@ -2843,7 +2902,27 @@ fn build_context_ordered(
     };
     let maximum_size = usize::try_from(budget.max_context_bytes)
         .unwrap_or(usize::MAX)
-        .min(usize::try_from(MAX_PLANNING_CONTEXT_BYTES).unwrap_or(usize::MAX));
+        .min(usize::try_from(MAX_PLANNING_CONTEXT_BYTES).unwrap_or(usize::MAX))
+        .min(port_limit.map_or(usize::MAX, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        }));
+    let packed_items = step_summaries
+        .iter()
+        .map(|(_, size)| *size)
+        .chain(summaries.iter().map(|(_, size)| *size))
+        .fold(0_usize, |total, size| {
+            total.saturating_add(size.saturating_add(1))
+        });
+    let full_size = canonical_size(&payload)
+        .map_err(|_| ContextBuildError::Canonicalization)?
+        .saturating_add(packed_items);
+    if full_size > maximum_size {
+        elide_oldest_outputs(
+            &mut payload.tool_outputs,
+            full_size - maximum_size,
+            maximum_size,
+        )?;
+    }
     let mut conservative_size =
         canonical_size(&payload).map_err(|_| ContextBuildError::Canonicalization)?;
     if conservative_size > maximum_size {
@@ -3870,6 +3949,7 @@ mod tests {
             &CapabilityRegistry::new(),
             &[],
             &test_budget(),
+            None,
         )
         .expect("ordered context should fit");
         let value = serde_json::to_value(&context).expect("context should serialize");
@@ -3894,6 +3974,7 @@ mod tests {
                 &CapabilityRegistry::new(),
                 &[],
                 &test_budget(),
+                None,
             ),
             Err(ContextBuildError::OutputBinding)
         ));
@@ -3909,6 +3990,7 @@ mod tests {
                 &CapabilityRegistry::new(),
                 &[],
                 &test_budget(),
+                None,
             ),
             Err(ContextBuildError::OutputBinding)
         ));
@@ -3958,6 +4040,7 @@ mod tests {
             &CapabilityRegistry::new(),
             &[],
             &test_budget(),
+            None,
         )
         .expect("context should fit");
         let value = serde_json::to_value(&context).expect("context should serialize");
@@ -3970,6 +4053,82 @@ mod tests {
         assert_eq!(repeats, [None, Some("first"), Some("first"), None]);
         assert_eq!(value["steps"][1]["repeatMeaning"], REPEAT_MEANING);
         assert!(value["steps"][0].get("repeatMeaning").is_none());
+    }
+
+    fn sized_output(step_id: &str, bytes: usize) -> PlanningToolOutput {
+        PlanningToolOutput {
+            step_id: step_id.to_owned(),
+            capability: CapabilityRef {
+                capability_id: "xgeny.fs/read-text".to_owned(),
+                contract_version: "1.0.0".to_owned(),
+            },
+            output_id: format!("output-{step_id}"),
+            output_digest: format!("sha256:{}", "a".repeat(64)),
+            receipt_digest: format!("sha256:{}", "b".repeat(64)),
+            canonical_size_bytes: u64::try_from(bytes).expect("size fits"),
+            output: Some(serde_json::json!({"text": "x".repeat(bytes)})),
+            superseded_by: None,
+            superseded_meaning: None,
+            elided: false,
+            elided_meaning: None,
+        }
+    }
+
+    fn elided_steps(outputs: &[PlanningToolOutput]) -> Vec<&str> {
+        outputs
+            .iter()
+            .filter(|output| output.elided())
+            .map(PlanningToolOutput::step_id)
+            .collect()
+    }
+
+    #[test]
+    fn an_output_that_fits_serializes_without_elision_fields() {
+        // ADR-0097: requests under the limit keep their bytes.
+        let raw = serde_json::to_string(&sized_output("s", 1)).expect("output should serialize");
+        assert!(raw.contains("\"output\":{\"text\":\"x\"}"));
+        assert!(!raw.contains("elided"));
+    }
+
+    #[test]
+    fn overflow_elides_the_oldest_outputs_and_keeps_the_recent_ones() {
+        let mut outputs = (0..8)
+            .map(|index| sized_output(&format!("s{index}"), 10_000))
+            .collect::<Vec<_>>();
+        // Overflow of 1 byte against a 100,000 budget still saves a whole quarter (25,000).
+        elide_oldest_outputs(&mut outputs, 1, 100_000).expect("elision should succeed");
+        assert_eq!(elided_steps(&outputs), ["s0", "s1", "s2"]);
+        let stub = serde_json::to_value(&outputs[0]).expect("stub should serialize");
+        assert!(stub.get("output").is_none());
+        assert_eq!(stub["elided"], true);
+        assert_eq!(stub["elidedMeaning"], ELIDED_OUTPUT_MEANING);
+        assert_eq!(stub["canonicalSizeBytes"], 10_000);
+        assert_eq!(stub["outputDigest"], outputs[0].output_digest());
+
+        let mut everything = (0..8)
+            .map(|index| sized_output(&format!("s{index}"), 10_000))
+            .collect::<Vec<_>>();
+        elide_oldest_outputs(&mut everything, 1_000_000, 100_000).expect("elision should succeed");
+        assert_eq!(elided_steps(&everything), ["s0", "s1", "s2", "s3", "s4"]);
+    }
+
+    #[test]
+    fn the_elided_prefix_holds_while_overflow_stays_in_the_same_quarter() {
+        // ADR-0097: a stable prefix lets the provider cache reuse it across calls.
+        let mut first = (0..8)
+            .map(|index| sized_output(&format!("s{index}"), 10_000))
+            .collect::<Vec<_>>();
+        elide_oldest_outputs(&mut first, 2_000, 100_000).expect("elision should succeed");
+        let mut later = (0..9)
+            .map(|index| sized_output(&format!("s{index}"), 10_000))
+            .collect::<Vec<_>>();
+        elide_oldest_outputs(&mut later, 12_000, 100_000).expect("elision should succeed");
+        assert_eq!(elided_steps(&first), elided_steps(&later));
+        let mut next_quarter = (0..9)
+            .map(|index| sized_output(&format!("s{index}"), 10_000))
+            .collect::<Vec<_>>();
+        elide_oldest_outputs(&mut next_quarter, 26_000, 100_000).expect("elision should succeed");
+        assert_eq!(elided_steps(&next_quarter).len(), 6);
     }
 
     #[test]
@@ -4022,6 +4181,7 @@ mod tests {
             &CapabilityRegistry::new(),
             &[],
             &test_budget(),
+            None,
         )
         .expect("context should fit");
         let value = serde_json::to_value(&context).expect("context should serialize");

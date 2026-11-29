@@ -40,6 +40,9 @@ const PROVIDER_DIALECT: &str = "openai.chat-completions/json-schema-v1";
 const JSON_OBJECT_DIALECT: &str = "openai.chat-completions/json-object-v1";
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4_096;
 const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Room for the request envelope around the planning context (`profileVersion`, `callId`,
+/// `requestDigest`, keys) and a transport's own framing of the prompt (ADR-0097).
+const PROMPT_ENVELOPE_RESERVE_BYTES: usize = 2048;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const DEFAULT_MAX_PROPOSAL_BYTES: usize = 256 * 1024;
 const DEFAULT_MAX_JSON_DEPTH: usize = 64;
@@ -812,6 +815,7 @@ pub struct OpenAiPlanner {
     transport: Box<dyn Transport + Send>,
     usage_observer: Option<Box<dyn FnMut(ModelCallObservation) + Send>>,
     rejection_observer: Option<Box<dyn FnMut(ProviderRejection) + Send>>,
+    prompt_byte_limit: Option<usize>,
 }
 
 impl OpenAiPlanner {
@@ -834,6 +838,7 @@ impl OpenAiPlanner {
             transport: Box::new(transport),
             usage_observer: None,
             rejection_observer: None,
+            prompt_byte_limit: None,
         })
     }
 
@@ -852,6 +857,7 @@ impl OpenAiPlanner {
             transport: Box::new(transport),
             usage_observer: None,
             rejection_observer: None,
+            prompt_byte_limit: None,
         }
     }
 
@@ -868,6 +874,7 @@ impl OpenAiPlanner {
             transport: Box::new(ExternalTransport(send)),
             usage_observer: None,
             rejection_observer: None,
+            prompt_byte_limit: None,
         }
     }
 
@@ -908,6 +915,16 @@ impl OpenAiPlanner {
             validate_artifact_response(response, &self.config, validator)?;
         }
         Ok(proposal)
+    }
+
+    /// Declare the transport's whole-prompt byte limit (the system prompt plus the request
+    /// envelope and planning context) when it is lower than the HTTP request limit, so the
+    /// runtime fits the planning context to it instead of building a request it rejects
+    /// (ADR-0097).
+    #[must_use]
+    pub const fn with_prompt_byte_limit(mut self, limit: usize) -> Self {
+        self.prompt_byte_limit = Some(limit);
+        self
     }
 
     /// Observe completed HTTP attempts without changing proposal or request semantics.
@@ -1348,6 +1365,7 @@ impl fmt::Debug for OpenAiPlanner {
             .field("transport", &"<redacted>")
             .field("usage_observer", &self.usage_observer.is_some())
             .field("rejection_observer", &self.rejection_observer.is_some())
+            .field("prompt_byte_limit", &self.prompt_byte_limit)
             .finish()
     }
 }
@@ -1355,6 +1373,14 @@ impl fmt::Debug for OpenAiPlanner {
 impl PlannerPort for OpenAiPlanner {
     fn planner_id(&self) -> &str {
         self.config.planner_id()
+    }
+
+    fn max_context_bytes(&self) -> Option<u64> {
+        let limit = self.prompt_byte_limit?;
+        let capacity = limit
+            .saturating_sub(self.config.system_prompt().len())
+            .saturating_sub(PROMPT_ENVELOPE_RESERVE_BYTES);
+        u64::try_from(capacity).ok()
     }
 
     fn request_profile_digest(&self) -> &str {
