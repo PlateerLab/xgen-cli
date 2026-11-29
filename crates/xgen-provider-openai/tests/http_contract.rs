@@ -19,7 +19,7 @@ use xgen_provider_openai::{
 use xgen_runtime::{
     AgentLoop, AgentLoopTick, CapabilityRegistry, EventFactory, EventFactoryError, EventMetadata,
     PlanMaterializationRequest, PlanMaterializer, PlanMaterializerFailure, PlannerPortFailure,
-    RunLease,
+    ResponseDefect, RunLease,
 };
 use xgen_workgraph::{
     AgentLoopBudget, AgentLoopState, AuthorizationBinding, AuthorizationUse,
@@ -632,7 +632,7 @@ fn evaluation_http_limit_preserves_core_dependencies_and_rejected_call_usage() {
             assert!(matches!(
                 tick,
                 AgentLoopTick::PlannerUnavailable {
-                    failure: PlannerPortFailure::InvalidResponse,
+                    failure: PlannerPortFailure::InvalidResponse(_),
                     ..
                 }
             ));
@@ -730,7 +730,13 @@ fn json_object_native_calls_still_reserve_validate_and_settle_exactly_once() {
     invalid["untrusted_extra"] = json!(true);
     for (content, finish, expected_failure) in [
         (valid.clone(), "stop", None),
-        (invalid, "stop", Some(PlannerPortFailure::InvalidResponse)),
+        (
+            invalid,
+            "stop",
+            Some(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::EnvelopeUnknownField,
+            )),
+        ),
         (valid, "length", Some(PlannerPortFailure::OutputTruncated)),
     ] {
         let mut envelope: Value = serde_json::from_slice(&provider_response(&content)).unwrap();
@@ -1154,6 +1160,7 @@ fn deterministic_provider_rejection_is_closed_without_raw_error_body() {
             settlement: ModelCallSettlement::Rejected {
                 reason: ModelCallRejectionReason::ProviderRejected,
                 proposal: None,
+                response_defect: None,
             },
             ..
         }

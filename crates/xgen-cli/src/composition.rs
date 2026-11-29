@@ -2726,7 +2726,7 @@ fn map_planner_unavailable(run_id: String, failure: PlannerPortFailure) -> Local
                 ),
             };
         }
-        PlannerPortFailure::InvalidResponse => ModelCallRejectionReason::PlannerInvalidResponse,
+        PlannerPortFailure::InvalidResponse(_) => ModelCallRejectionReason::PlannerInvalidResponse,
         PlannerPortFailure::ProviderLimit => ModelCallRejectionReason::ProviderLimit,
         PlannerPortFailure::RequestTooLarge => ModelCallRejectionReason::RequestTooLarge,
         PlannerPortFailure::RateLimited => ModelCallRejectionReason::RateLimited,

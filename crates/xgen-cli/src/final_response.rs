@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use xgen_adapter_process::PROCESS_EXECUTE_CAPABILITY_ID;
 use xgen_local_store::{RunStore, SqliteRunStore};
 use xgen_provider_openai::{CompletionCheck, OpenAiPlanner};
-use xgen_runtime::{PlanProposal, PlannerCallRequest, PlannerPort, PlannerPortFailure};
+use xgen_runtime::{
+    PlanProposal, PlannerCallRequest, PlannerPort, PlannerPortFailure, ResponseDefect,
+};
 use xgen_workgraph::{EffectClass, RunEventBody, validate_completion_summary_candidate};
 
 use crate::material_catalog::RunMaterialCatalog;
@@ -49,8 +51,8 @@ impl ReceiptReportPlanner {
         // Read-only preflight can return a private snapshot. Open it after this
         // call has been reserved, not when the planner is constructed.
         let store = SqliteRunStore::open_existing_read_only(&self.database)
-            .map_err(|_| PlannerPortFailure::InvalidResponse)?;
-        let invalid = || PlannerPortFailure::InvalidResponse;
+            .map_err(|_| PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified))?;
+        let invalid = || PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified);
         let (snapshot, mut receipts) = store
             .load_with_execution_receipts()
             .map_err(|_| invalid())?;
@@ -245,7 +247,7 @@ fn completion_report(
         report["verification"] = completion_evidence(checks, commands, check_steps, boundary)
             .map_err(|reason| {
                 eprintln!("XGEN_COMPLETION_CHECK reason={reason}");
-                PlannerPortFailure::InvalidResponse
+                PlannerPortFailure::InvalidResponse(ResponseDefect::CompletionCheckFailed)
             })?;
         report["format_version"] = json!(2);
     }

@@ -2436,6 +2436,56 @@ fn a_truncated_response_is_sampled_again_with_its_reason() {
 }
 
 #[test]
+fn a_malformed_response_is_retried_with_its_defect_class() {
+    // ADR-0098: the retry names the broken part of the contract, not just "invalid".
+    let fixture = tempdir().unwrap();
+    let state = fixture.path().join("state");
+    let workspace = fixture.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let answer = provider_response(&json!({
+        "formatVersion": 1, "kind": "response_candidate", "steps": [], "summary": "answer"
+    }));
+    let mut flattened: Value = serde_json::from_slice(&answer).unwrap();
+    flattened["choices"][0]["message"]["content"] = json!(
+        r#"{"formatVersion":1,"kind":"plan","key":"a","objective":"b","dependsOn":[],"capability":{"capabilityId":"x","contractVersion":"1"},"arguments":{},"summary":""}"#
+    );
+    let server =
+        SequentialServer::spawn_responses(vec![serde_json::to_vec(&flattened).unwrap(), answer]);
+    let result = bounded_output(xgen(&state).args([
+        "run",
+        "--workspace",
+        path_text(&workspace),
+        "--base-url",
+        &server.base_url,
+        "--model",
+        MODEL,
+        "--tokenizer",
+        TOKENIZER,
+        "--allow-dir",
+        ".",
+        "--allow-remote-model-egress",
+        "--conversation-responses",
+        "Answer.",
+    ]))
+    .unwrap();
+    let requests: Vec<_> = (0..2)
+        .map(|_| server.requests.recv_timeout(TEST_TIMEOUT).unwrap())
+        .collect();
+    server.handle.join().unwrap();
+    let rejection = &planning_context(&requests[1])["previousResponseRejection"];
+    assert_eq!(
+        rejection["reason"], "planner_invalid_response",
+        "{rejection}"
+    );
+    assert_eq!(
+        rejection["responseDefect"], "step_fields_at_top_level",
+        "{rejection}"
+    );
+    assert!(rejection["meaning"].to_string().contains("inside"));
+    assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+}
+
+#[test]
 #[cfg(unix)]
 fn run_names_collections_that_must_be_rebuilt_and_does_not_start() {
     let fixture = tempdir().unwrap();
