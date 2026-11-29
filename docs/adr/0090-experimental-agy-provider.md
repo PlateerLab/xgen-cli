@@ -51,6 +51,8 @@ Native 활동은 관찰 후 process group을 중단한다. 도구가 이미 실�
 사전 차단·OS sandbox·raw model API라고 부르지 않는다. 불확정 실패를 완료나 안전한 자동 재시도로
 바꾸지 않는다. Native 세부 사유는 고정 stderr code, journal은 기존 model-call Unknown 계약을 쓴다.
 
+예외: agy가 끌 수 없는 내장 `manage_task`의 `Action=list` 단독 호출만 허용한다([ADR-0096](0096-agy-task-listing-tolerance.md)).
+
 TUI/REPL의 취소 flag를 agy polling loop에도 연결한다. Headless SIGINT와 host SIGTERM/SIGHUP의 기존
 watcher에는 일반 host cleanup hook을 추가해 owned agy process group과 private 임시 폴더도 정리한다. Callback은 signal
 handler 안이 아니라 watcher thread에서 실행한다. 기존 PTY cleanup도 그대로 수행한다. Process group을
