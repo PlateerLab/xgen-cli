@@ -40,6 +40,18 @@ class TooLarge(Exception):
     pass
 
 
+class Quota(Exception):
+    pass
+
+
+def listing_only(event):
+    step = event["step_update"]
+    info = step.get("tool_info") or {}
+    name = step.get("tool_name") or info.get("name")
+    return (name == "manage_task" and set(info.get("parameters") or {}) == {"Action"}
+            and info["parameters"]["Action"] == "list" and not step.get("subagent_info"))
+
+
 KEEP_ENV = (
     "PATH", "HOME", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
     "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
@@ -60,8 +72,7 @@ def docker_subnets():
 
 
 class Agy:
-    def __init__(self, executable, model, timeout, tolerated=()):
-        self.tolerated = set(tolerated)
+    def __init__(self, executable, model, timeout):
         self.executable = executable
         self.model = model
         self.timeout = timeout
@@ -103,12 +114,16 @@ class Agy:
         tools = [e for e in events
                  if (e.get("step_update") or {}).get("step_type") == "tool"
                  or (e.get("step_update") or {}).get("tool_info")]
-        names = {(e["step_update"].get("tool_name")
-                  or (e["step_update"].get("tool_info") or {}).get("name")) for e in tools}
-        tolerated = bool(tools) and names <= self.tolerated
+        # Same rule as xgen's agy transport (ADR-0096): agy runs its built-in manage_task
+        # despite the planner-only agent and deny list. Only Action=list is tolerated; with
+        # every other tool denied there is no background task to list, kill or feed.
+        tolerated = bool(tools) and all(listing_only(e) for e in tools)
         if tolerated:
             tools = []
         finals = [e for e in events if e.get("event") == "result"]
+        errors = done.stderr.decode(errors="replace")
+        if "RESOURCE_EXHAUSTED" in errors:
+            raise Quota(errors[-400:])
         if done.returncode != 0 or len(finals) != 1 or tools \
                 or finals[0]["result"].get("status") != "SUCCESS":
             raise RuntimeError(json.dumps({
@@ -120,7 +135,7 @@ class Agy:
                 if finals else None}))
         result = finals[0]["result"]
         return prompt, result["response"], usage(result.get("usage") or {}), \
-            sorted(names) if tolerated else []
+            ["manage_task:list"] if tolerated else []
 
 
 def usage(raw):
@@ -195,6 +210,11 @@ class Handler(BaseHTTPRequestHandler):
             self.write(record)
             return self.reply(413, {"error": {"message": "prompt too large",
                                               "type": "request_too_large"}})
+        except Quota as error:
+            record.update(error=f"quota {error}", seconds=round(time.time() - started, 2))
+            self.write(record)
+            return self.reply(429, {"error": {"message": "agy quota exhausted",
+                                              "type": "rate_limited"}})
         except Exception as error:  # noqa: BLE001 - recorded, surfaced as 502
             record.update(error=str(error), seconds=round(time.time() - started, 2))
             self.write(record)
@@ -227,14 +247,8 @@ def main():
     parser.add_argument("--agy", default=str(Path.home() / ".local/bin/agy"))
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--log-dir", default="/tmp/hb/bridge")
-    # Case-specific workaround (agy only): agy's built-in manage_task sometimes runs despite
-    # the planner-only agent and deny list, while the final response is still valid. Off by
-    # default so the bridge stays as strict as xgen's agy transport. Remove once agy can deny
-    # it or xgen's transport decides how to treat it.
-    parser.add_argument("--tolerate-tool", action="append", default=[],
-                        help="accept a response whose only agy tool steps are these tools")
     args = parser.parse_args()
-    Handler.agy = Agy(args.agy, args.model, args.timeout, args.tolerate_tool)
+    Handler.agy = Agy(args.agy, args.model, args.timeout)
     Handler.log_dir = Path(args.log_dir)
     Handler.log_dir.mkdir(parents=True, exist_ok=True)
     Handler.subnets = docker_subnets()

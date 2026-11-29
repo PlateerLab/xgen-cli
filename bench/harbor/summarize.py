@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarize a Harbor job run by the xgen adapter, one row per trial.
 
-Usage: python3 bench/harbor/summarize.py <job-dir> [--json]
+Usage: python3 bench/harbor/summarize.py <job-dir>... [--json]
 
 Columns come from files the adapter copies into each trial's agent log dir:
 reward (verifier), xgen exit codes per attempt, the terminal XGEN_ line, and journal
@@ -53,9 +53,12 @@ def terminal(agent: Path):
 
 
 def main():
-    job = Path(sys.argv[1])
+    trials = []
+    for job in (Path(a) for a in sys.argv[1:] if not a.startswith("--")):
+        # A job dir holds trial dirs; a parent of several job dirs (rerun.sh) is also accepted.
+        trials += [p.parent for p in job.glob("*/agent")] + [p.parent for p in job.glob("*/*/agent")]
     rows = []
-    for trial in sorted(p for p in job.iterdir() if p.is_dir()):
+    for trial in sorted(set(trials)):
         agent = trial / "agent"
         reward = trial / "verifier/reward.txt"
         exits = (agent / "xgen.exits").read_text().split() if (agent / "xgen.exits").exists() else []
