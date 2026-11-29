@@ -1,10 +1,10 @@
 # ADR-0098: 형식 거절의 구체 이유를 다음 요청에 전달하기
 
 - 날짜: 2026-11-29
-- 상태: 제안(사용자 검토 대기). 구현 전.
+- 상태: 1번 구현(2026-11-30, 사용자 승인). 2번(문자열 보정)은 1번 실측 뒤 별도 판단. 실측 대기.
 - 변경 분류: 범용 provider 응답 해석·planning feedback. 특정 과업·언어·모델 규칙 없음.
 - 기존 경계: ADR-0061(거절 응답 2회 재시도), ADR-0064(`previousResponseRejection`), ADR-0068(닫는 괄호 보정)
-- protocol·journal 변경(제안): `Rejected` settlement와 `previousResponseRejection`에 선택 필드 `responseDefect`
+- protocol·journal 변경: `Rejected` settlement와 `previousResponseRejection`에 선택 필드 `responseDefect`
   (고정 code)가 붙는다. 없으면 직렬화하지 않는다. 거절이 없던 요청은 바이트가 같다.
 
 ## 문제
@@ -61,6 +61,25 @@ Provider가 응답 해석에 실패하면 이유를 고정 code `responseDefect`
 필드 이름은 계약 상수라 응답을 되돌려 보내는 게 아니다. 분류는 serde 오류 범주와 계약 검사 순서로 정한다.
 특정 모델 출력 모양에 맞춘 문자열 비교는 하지 않는다.
 
+**구현**
+- `PlannerPortFailure::InvalidResponse(ResponseDefect)`가 code를 싣는다.
+- runtime이 `ModelCallSettlement::Rejected.response_defect`로 journal에 남기고, 다음 context의
+  `previousResponseRejection.responseDefect`와 code별 `meaning`으로 넘긴다.
+- JSON 문법 오류는 serde가 멈춘 위치와, 문자열 상태만 추적하는 스캔이 찾은 첫 결함 위치가 같을 때만
+  제어 문자·escape로 본다. 그래서 escape 안 한 `"`가 문자열을 일찍 닫은 경우는 뒤에 있는 줄바꿈 때문에
+  잘못 분류되지 않는다.
+- 봉투 오류는 Step 필드가 최상위에 있는지 먼저 보고, 그다음 봉투 필드 누락, 알 수 없는 필드,
+  kind·formatVersion 순으로 본다.
+- agy transport는 응답을 미리 JSON 검사하던 단계를 뺐다. 이제 HTTP와 같은 decoder가 판정하고 분류한다.
+  그 결과 agy 응답도 ADR-0068 닫는 괄호 보정을 받는다(전에는 사전 검사에서 먼저 거절됐다).
+- provider 응답 봉투 자체의 결함과 그 밖의 경우는 `unclassified`이고, 기존 문장을 쓴다.
+
+**검증**
+- 기준선 bridge 응답 1,511개에 Rust decoder를 직접 돌렸다. 거절 146건이 모두 구체 code로 분류됐고
+  `unclassified`는 0건이다. Python 분석과 갈래가 일치한다. 빈 응답 2건은 `not_json`이다.
+- `diff-model-requests`: 8개 사례 중 거절 재시도 사례만 `meaning`이 바뀌고 `responseDefect`가 붙었다.
+  다른 요청은 같다(`durationMs` 실행 시간 차이 제외).
+
 ### 2. 뜻이 하나뿐인 문자열 보정 (선택, 별도 판단)
 
 ADR-0068(닫는 괄호 보정)과 같은 성격의 보정이다. 문자열 안의 두 경우는 뜻이 하나뿐이다.
@@ -88,7 +107,12 @@ ADR-0068(닫는 괄호 보정)과 같은 성격의 보정이다. 문자열 안�
 - held-out 1: ADR-0097 실측(설계 16·held-out 16과업)에서 새로 쌓이는 응답에 같은 분류기를 돌린다. 같은 code
   집합이 거절의 95% 이상을 덮는지 본다.
 - held-out 2(실측): 3연속으로 끝난 8과업은 설계 쪽이다. held-out은 기준선에서 invalid가 많았던 다른 과업 8개다.
-  1번만, 그리고 1+2번을 각각 2회 돌린다.
+  결과를 보기 전에 고정했다.
+  - 설계: break-filter-js-from-html, circuit-fibsqrt, feal-differential-cryptanalysis,
+    feal-linear-cryptanalysis, gcode-to-text, headless-terminal, protein-assembly, write-compressor
+  - held-out: large-scale-text-editing, extract-elf, vulnerable-secret, crack-7z-hash,
+    llm-inference-batching-scheduler, extract-moves-from-video, gpt2-codegolf, path-tracing-reverse
+  - 비교는 ADR-0097만 적용한 바이너리와 ADR-0097+0098 바이너리다(요청 크기로 일찍 멈추는 효과를 빼려고).
 
 **지표**
 - 호출당 invalid 비율

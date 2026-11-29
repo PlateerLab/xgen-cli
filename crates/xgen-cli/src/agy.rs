@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use url::Url;
 use xgen_provider_openai::parse_unique_json;
-use xgen_runtime::PlannerPortFailure;
+use xgen_runtime::{PlannerPortFailure, ResponseDefect};
 
 pub const DEFAULT_MODEL: &str = "gemini-3.8-flash-low";
 const AGENT: &str = include_str!("agy-agent.md");
@@ -384,12 +384,12 @@ impl Transport {
         if request["model"].as_str() != Some(self.model.as_str()) {
             return Err(PlannerPortFailure::ProviderLimit);
         }
-        let system = request["messages"][0]["content"]
-            .as_str()
-            .ok_or(PlannerPortFailure::InvalidResponse)?;
-        let user = request["messages"][1]["content"]
-            .as_str()
-            .ok_or(PlannerPortFailure::InvalidResponse)?;
+        let system = request["messages"][0]["content"].as_str().ok_or(
+            PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified),
+        )?;
+        let user = request["messages"][1]["content"].as_str().ok_or(
+            PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified),
+        )?;
         let prompt = format!(
             "HOST SYSTEM INSTRUCTIONS:\n{system}\nHOST REQUEST AND OBSERVATIONS:\n{user}\n{}",
             self.closing
@@ -420,19 +420,24 @@ impl Transport {
             || finals.len() != 1
             || finals[0]["result"]["status"] != "SUCCESS"
         {
-            return Err(PlannerPortFailure::InvalidResponse);
+            return Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified,
+            ));
         }
         let result = &finals[0]["result"];
         let response = result["response"]
             .as_str()
-            .ok_or(PlannerPortFailure::InvalidResponse)?;
-        parse_unique_json(response.as_bytes(), 64)?;
+            .ok_or(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified,
+            ))?;
+        // The shared decoder parses the content and classifies a defect (ADR-0098), so it is not
+        // checked here.
         let mut envelope = json!({"model":self.model,"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":response}}]});
         if let Some(usage) = normalized_usage(&result["usage"]) {
             envelope["usage"] = usage;
         }
-        let encoded =
-            serde_json::to_vec(&envelope).map_err(|_| PlannerPortFailure::InvalidResponse)?;
+        let encoded = serde_json::to_vec(&envelope)
+            .map_err(|_| PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified))?;
         if encoded.len() > max_response_bytes {
             return Err(PlannerPortFailure::ProviderLimit);
         }

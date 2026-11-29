@@ -489,6 +489,7 @@ fn rejected_calls_consume_call_budget_but_not_accepted_turn_budget() {
             settlement: ModelCallSettlement::Rejected {
                 reason: ModelCallRejectionReason::PlannerInvalidResponse,
                 proposal: None,
+                response_defect: None,
             },
         },
     );
@@ -785,6 +786,7 @@ fn unknown_call_blocks_late_response_until_explicit_abandonment() {
                 settlement: ModelCallSettlement::Rejected {
                     reason: ModelCallRejectionReason::ProposalRejected,
                     proposal: None,
+                    response_defect: None,
                 },
             },
         ),
@@ -856,6 +858,7 @@ fn stale_head_requires_stale_rejection_and_other_rejections_require_immediate_he
                 settlement: ModelCallSettlement::Rejected {
                     reason: ModelCallRejectionReason::ProposalRejected,
                     proposal: None,
+                    response_defect: None,
                 },
             },
         ),
@@ -869,6 +872,7 @@ fn stale_head_requires_stale_rejection_and_other_rejections_require_immediate_he
             settlement: ModelCallSettlement::Rejected {
                 reason: ModelCallRejectionReason::StaleHead,
                 proposal: None,
+                response_defect: None,
             },
         },
     );
@@ -901,6 +905,7 @@ fn stale_head_requires_stale_rejection_and_other_rejections_require_immediate_he
                 settlement: ModelCallSettlement::Rejected {
                     reason: ModelCallRejectionReason::StaleHead,
                     proposal: None,
+                    response_defect: None,
                 },
             },
         ),

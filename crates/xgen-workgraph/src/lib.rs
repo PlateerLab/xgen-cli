@@ -1611,6 +1611,41 @@ pub enum ProposalRejectionCode {
     InvalidCompletionSummary,
 }
 
+/// Closed, value-free class of a response the provider adapter could not decode (ADR-0098).
+///
+/// It names which part of the response contract was broken, never the response content, so it is
+/// safe to journal and to show the planner on its next turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseDefect {
+    /// The text was not a JSON object at all (prose, a refusal notice, an array).
+    NotJson,
+    /// A string held a raw newline, tab or other control character.
+    JsonControlCharacter,
+    /// A string held a backslash escape JSON does not define.
+    JsonInvalidEscape,
+    /// The JSON ended before every string, object and array was closed.
+    JsonTruncated,
+    /// Any other JSON syntax error, typically an unescaped `"` inside a string.
+    JsonSyntax,
+    /// A response envelope field was missing.
+    EnvelopeMissingField,
+    /// The response envelope had a field the contract does not define.
+    EnvelopeUnknownField,
+    /// Step fields were written at the top level instead of inside `steps`.
+    StepFieldsAtTopLevel,
+    /// A step or dependency did not have the contract's fields and values.
+    StepShape,
+    /// `formatVersion` or the fields required by `kind` did not match.
+    KindShape,
+    /// The response was larger than the proposal limit.
+    ResponseTooLarge,
+    /// A completion or response candidate failed a host completion check.
+    CompletionCheckFailed,
+    /// The provider reply itself was malformed, or the defect has no finer class.
+    Unclassified,
+}
+
 /// The latest settled model call, kept only while it was a rejection and no call followed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1618,6 +1653,8 @@ pub struct ModelCallRejectionFeedback {
     pub reason: ModelCallRejectionReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<ProposalRejectionCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_defect: Option<ResponseDefect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1650,6 +1687,10 @@ pub enum ModelCallSettlement {
         /// reasons and for settlements recorded before it existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal: Option<ProposalRejectionCode>,
+        /// Fixed class of a `planner_invalid_response` settlement (ADR-0098); absent for other
+        /// reasons and for settlements recorded before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_defect: Option<ResponseDefect>,
     },
     Abandoned {
         reason: ModelCallAbandonmentReason,
@@ -4091,11 +4132,15 @@ fn settle_model_call(
         ModelCallSettlement::Abandoned { .. } => {}
     }
     calls.last_rejection = match settlement {
-        ModelCallSettlement::Rejected { reason, proposal }
-            if reason != ModelCallRejectionReason::StaleHead =>
-        {
-            Some(ModelCallRejectionFeedback { reason, proposal })
-        }
+        ModelCallSettlement::Rejected {
+            reason,
+            proposal,
+            response_defect,
+        } if reason != ModelCallRejectionReason::StaleHead => Some(ModelCallRejectionFeedback {
+            reason,
+            proposal,
+            response_defect,
+        }),
         _ => None,
     };
     calls.settled_calls = calls

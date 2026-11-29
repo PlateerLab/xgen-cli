@@ -18,7 +18,7 @@ use url::{Host, Url};
 use xgen_domain::CapabilityRef;
 use xgen_runtime::{
     PlanDependency, PlanProposal, PlannerCallRequest, PlannerPort, PlannerPortFailure,
-    ProposedPlanStep,
+    ProposedPlanStep, ResponseDefect,
 };
 
 mod completion;
@@ -883,12 +883,16 @@ impl OpenAiPlanner {
             (self.config.evaluation_step_limit, &proposal)
             && (steps.is_empty() || steps.len() > limit.max_steps())
         {
-            return Err(PlannerPortFailure::InvalidResponse);
+            return Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified,
+            ));
         }
         if matches!(proposal, PlanProposal::ResponseCandidate { .. })
             && !self.config.conversation_responses
         {
-            return Err(PlannerPortFailure::InvalidResponse);
+            return Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified,
+            ));
         }
         if let Some(validator) = &self.config.completion_validator {
             let summary = match &proposal {
@@ -898,9 +902,13 @@ impl OpenAiPlanner {
             };
             if let Some(summary) = summary {
                 let value = parse_unique_json(summary.as_bytes(), self.config.max_json_depth)
-                    .map_err(|_| PlannerPortFailure::InvalidResponse)?;
+                    .map_err(|_| {
+                        PlannerPortFailure::InvalidResponse(ResponseDefect::CompletionCheckFailed)
+                    })?;
                 if !validator.is_valid(&value) {
-                    return Err(PlannerPortFailure::InvalidResponse);
+                    return Err(PlannerPortFailure::InvalidResponse(
+                        ResponseDefect::CompletionCheckFailed,
+                    ));
                 }
             }
         }
@@ -1660,7 +1668,9 @@ impl Transport for UreqTransport {
             .and_then(|value| value.parse::<u64>().ok())
             .is_some_and(|length| length > request.max_response_bytes as u64)
         {
-            return Err(PlannerPortFailure::InvalidResponse);
+            return Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified,
+            ));
         }
         let read_limit = u64::try_from(request.max_response_bytes)
             .unwrap_or(u64::MAX)
@@ -1672,7 +1682,9 @@ impl Transport for UreqTransport {
             .read_to_vec()
             .map_err(|error| map_transport_error(&error))?;
         if body.len() > request.max_response_bytes {
-            return Err(PlannerPortFailure::InvalidResponse);
+            return Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified,
+            ));
         }
         Ok(body)
     }
@@ -1762,7 +1774,9 @@ fn read_rejection(
 fn map_transport_error(error: &ureq::Error) -> PlannerPortFailure {
     match error {
         ureq::Error::Timeout(_) => PlannerPortFailure::Timeout,
-        ureq::Error::BodyExceedsLimit(_) => PlannerPortFailure::InvalidResponse,
+        ureq::Error::BodyExceedsLimit(_) => {
+            PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified)
+        }
         _ => PlannerPortFailure::Unavailable,
     }
 }
@@ -1801,7 +1815,7 @@ const fn map_compatibility_transport_failure(
     match failure {
         PlannerPortFailure::Timeout => OpenAiCompatibilityCheckFailure::Timeout,
         PlannerPortFailure::Unavailable => OpenAiCompatibilityCheckFailure::Unavailable,
-        PlannerPortFailure::InvalidResponse | PlannerPortFailure::OutputTruncated => {
+        PlannerPortFailure::InvalidResponse(_) | PlannerPortFailure::OutputTruncated => {
             OpenAiCompatibilityCheckFailure::InvalidResponse
         }
         PlannerPortFailure::ProviderLimit | PlannerPortFailure::RateLimited => {
@@ -1914,16 +1928,22 @@ fn decode_chat_response_with_codec(
     atomic_json: bool,
 ) -> Result<PlanProposal, PlannerPortFailure> {
     let envelope = parse_unique_json(body, max_json_depth)?;
-    let response: ChatCompletionResponse =
-        serde_json::from_value(envelope).map_err(|_| PlannerPortFailure::InvalidResponse)?;
+    let response: ChatCompletionResponse = serde_json::from_value(envelope)
+        .map_err(|_| PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified))?;
     if response.model != expected_model {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ));
     }
     let [choice] = response.choices.as_slice() else {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ));
     };
     if choice.index != 0 || choice.message.role != "assistant" {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ));
     }
     if choice.finish_reason == "length" {
         return Err(PlannerPortFailure::OutputTruncated);
@@ -1933,33 +1953,24 @@ fn decode_chat_response_with_codec(
         || choice.message.tool_calls.is_some()
         || choice.message.function_call.is_some()
     {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ));
     }
     let content = choice
         .message
         .content
         .as_deref()
-        .ok_or(PlannerPortFailure::InvalidResponse)?;
-    if content.len() > max_proposal_bytes {
-        return Err(PlannerPortFailure::InvalidResponse);
-    }
-    let proposal_value =
-        parse_unique_json(content.as_bytes(), max_json_depth).or_else(|error| {
-            // ADR-0068: a model that drops a closer inside nested arguments gets one rebalance.
-            rebalance_json_closers(content)
-                .filter(|repaired| repaired.len() <= max_proposal_bytes)
-                .and_then(|repaired| parse_unique_json(repaired.as_bytes(), max_json_depth).ok())
-                .ok_or(error)
-        })?;
-    let proposal: ProposalDocument =
-        serde_json::from_value(proposal_value).map_err(|_| PlannerPortFailure::InvalidResponse)?;
-    if proposal.format_version != 1 {
-        return Err(PlannerPortFailure::InvalidResponse);
-    }
+        .ok_or(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ))?;
+    let proposal = decode_proposal_document(content, max_proposal_bytes, max_json_depth)?;
     match proposal.kind {
         ProposalKind::Plan => {
             if !proposal.summary.is_empty() {
-                return Err(PlannerPortFailure::InvalidResponse);
+                return Err(PlannerPortFailure::InvalidResponse(
+                    ResponseDefect::KindShape,
+                ));
             }
             let steps = proposal
                 .steps
@@ -1987,7 +1998,9 @@ fn decode_chat_response_with_codec(
         }
         ProposalKind::CompletionCandidate | ProposalKind::ResponseCandidate => {
             if !proposal.steps.is_empty() || proposal.summary.is_empty() {
-                return Err(PlannerPortFailure::InvalidResponse);
+                return Err(PlannerPortFailure::InvalidResponse(
+                    ResponseDefect::KindShape,
+                ));
             }
             Ok(match proposal.kind {
                 ProposalKind::ResponseCandidate => {
@@ -2043,10 +2056,12 @@ fn validate_artifact_response(
     validator: &jsonschema::Validator,
 ) -> Result<(), PlannerPortFailure> {
     let envelope = parse_unique_json(body, config.max_json_depth)?;
-    let response: ChatCompletionResponse =
-        serde_json::from_value(envelope).map_err(|_| PlannerPortFailure::InvalidResponse)?;
+    let response: ChatCompletionResponse = serde_json::from_value(envelope)
+        .map_err(|_| PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified))?;
     let [choice] = response.choices.as_slice() else {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ));
     };
     // Preserve the existing truncation classification; full envelope validation follows.
     if choice.finish_reason == "length" {
@@ -2056,22 +2071,28 @@ fn validate_artifact_response(
         .message
         .content
         .as_deref()
-        .ok_or(PlannerPortFailure::InvalidResponse)?;
+        .ok_or(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ))?;
     if content.len() > config.max_proposal_bytes {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ));
     }
     let proposal: ProposalDocument = serde_json::from_value(parse_unique_json(
         content.as_bytes(),
         config.max_json_depth,
     )?)
-    .map_err(|_| PlannerPortFailure::InvalidResponse)?;
+    .map_err(|_| PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified))?;
     for step in proposal.steps {
         if !step
             .arguments
             .get("jsonContent")
             .is_some_and(|value| validator.is_valid(value))
         {
-            return Err(PlannerPortFailure::InvalidResponse);
+            return Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified,
+            ));
         }
     }
     Ok(())
@@ -2081,13 +2102,17 @@ fn decode_atomic_json_arguments(
     capability: &CapabilityRef,
     value: Value,
 ) -> Result<Value, PlannerPortFailure> {
-    let capability =
-        serde_json::to_value(capability).map_err(|_| PlannerPortFailure::InvalidResponse)?;
+    let capability = serde_json::to_value(capability)
+        .map_err(|_| PlannerPortFailure::InvalidResponse(ResponseDefect::StepShape))?;
     if capability != json!({"capabilityId":"xgeny.fs/write-atomic", "contractVersion":"1.0.0"}) {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::StepShape,
+        ));
     }
     let Value::Object(mut args) = value else {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::StepShape,
+        ));
     };
     if args.len() != 3
         || !args.get("path").is_some_and(Value::is_string)
@@ -2096,13 +2121,17 @@ fn decode_atomic_json_arguments(
             .is_some_and(|v| v.is_null() || v.is_string())
         || !args.get("jsonContent").is_some_and(Value::is_object)
     {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::StepShape,
+        ));
     }
     let object = args
         .remove("jsonContent")
-        .ok_or(PlannerPortFailure::InvalidResponse)?;
-    let content =
-        serde_json::to_string(&object).map_err(|_| PlannerPortFailure::InvalidResponse)?;
+        .ok_or(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::StepShape,
+        ))?;
+    let content = serde_json::to_string(&object)
+        .map_err(|_| PlannerPortFailure::InvalidResponse(ResponseDefect::StepShape))?;
     args.insert("content".into(), Value::String(content));
     Ok(Value::Object(args))
 }
@@ -2214,10 +2243,138 @@ fn decode_dependency(dependency: DependencyDocument) -> Result<PlanDependency, P
         {
             Ok(PlanDependency::proposed(dependency.key))
         }
-        DependencyKind::ExistingStep | DependencyKind::ProposedStep => {
-            Err(PlannerPortFailure::InvalidResponse)
-        }
+        DependencyKind::ExistingStep | DependencyKind::ProposedStep => Err(
+            PlannerPortFailure::InvalidResponse(ResponseDefect::StepShape),
+        ),
     }
+}
+
+/// Parse proposal text into the proposal document, classifying any defect (ADR-0098).
+fn decode_proposal_document(
+    content: &str,
+    max_proposal_bytes: usize,
+    max_json_depth: usize,
+) -> Result<ProposalDocument, PlannerPortFailure> {
+    let invalid = PlannerPortFailure::InvalidResponse;
+    if content.len() > max_proposal_bytes {
+        return Err(invalid(ResponseDefect::ResponseTooLarge));
+    }
+    let value = parse_unique_json(content.as_bytes(), max_json_depth)
+        .or_else(|error| {
+            // ADR-0068: a model that drops a closer inside nested arguments gets one rebalance.
+            rebalance_json_closers(content)
+                .filter(|repaired| repaired.len() <= max_proposal_bytes)
+                .and_then(|repaired| parse_unique_json(repaired.as_bytes(), max_json_depth).ok())
+                .ok_or(error)
+        })
+        .map_err(|_| invalid(diagnose_json_text(content)))?;
+    let proposal = ProposalDocument::deserialize(&value)
+        .map_err(|_| invalid(diagnose_proposal_value(&value)))?;
+    if proposal.format_version != 1 {
+        return Err(invalid(ResponseDefect::KindShape));
+    }
+    Ok(proposal)
+}
+
+const ENVELOPE_FIELDS: [&str; 4] = ["formatVersion", "kind", "steps", "summary"];
+const STEP_FIELDS: [&str; 5] = ["key", "objective", "dependsOn", "capability", "arguments"];
+
+/// Classify proposal text that failed to parse as JSON (ADR-0098).
+///
+/// A scan that tracks only string state finds the first raw control character or undefined escape
+/// inside a string. It is reported only when the parser stopped there; a parser error earlier in
+/// the text (for example an unescaped quote that ended a string) is a general syntax error.
+fn diagnose_json_text(text: &str) -> ResponseDefect {
+    if !text.trim_start().starts_with('{') {
+        return ResponseDefect::NotJson;
+    }
+    let Err(error) = serde_json::from_str::<UniqueJsonValue>(text) else {
+        return ResponseDefect::Unclassified;
+    };
+    let stopped_at = byte_offset(text, error.line(), error.column());
+    if let Some((offset, defect)) = first_string_defect(text)
+        && offset <= stopped_at.saturating_add(1)
+    {
+        return defect;
+    }
+    if error.is_eof() {
+        ResponseDefect::JsonTruncated
+    } else {
+        ResponseDefect::JsonSyntax
+    }
+}
+
+/// Byte offset of a `serde_json` error position (1-based line, byte column).
+fn byte_offset(text: &str, line: usize, column: usize) -> usize {
+    let line_start = text
+        .match_indices('\n')
+        .nth(line.saturating_sub(2))
+        .map_or(0, |(index, _)| index + 1);
+    if line <= 1 {
+        column
+    } else {
+        line_start + column
+    }
+}
+
+fn first_string_defect(text: &str) -> Option<(usize, ResponseDefect)> {
+    let bytes = text.as_bytes();
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if !in_string {
+            in_string = byte == b'"';
+        } else if byte == b'"' {
+            in_string = false;
+        } else if byte < 0x20 {
+            return Some((index, ResponseDefect::JsonControlCharacter));
+        } else if byte == b'\\' {
+            let valid = match bytes.get(index + 1) {
+                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => true,
+                Some(b'u') => bytes
+                    .get(index + 2..index + 6)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)),
+                Some(_) => false,
+                None => return None,
+            };
+            if !valid {
+                return Some((index, ResponseDefect::JsonInvalidEscape));
+            }
+            index += 1;
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Classify a parsed proposal value that does not match the proposal document (ADR-0098).
+fn diagnose_proposal_value(value: &Value) -> ResponseDefect {
+    let Some(object) = value.as_object() else {
+        return ResponseDefect::NotJson;
+    };
+    if STEP_FIELDS.iter().any(|field| object.contains_key(*field)) {
+        return ResponseDefect::StepFieldsAtTopLevel;
+    }
+    if ENVELOPE_FIELDS
+        .iter()
+        .any(|field| !object.contains_key(*field))
+    {
+        return ResponseDefect::EnvelopeMissingField;
+    }
+    if object
+        .keys()
+        .any(|key| !ENVELOPE_FIELDS.contains(&key.as_str()))
+    {
+        return ResponseDefect::EnvelopeUnknownField;
+    }
+    let known_kind = object["kind"]
+        .as_str()
+        .is_some_and(|kind| matches!(kind, "plan" | "completion_candidate" | "response_candidate"));
+    if !known_kind || !object["formatVersion"].is_u64() || !object["summary"].is_string() {
+        return ResponseDefect::KindShape;
+    }
+    ResponseDefect::StepShape
 }
 
 /// Decode bounded JSON while rejecting duplicate object keys.
@@ -2226,11 +2383,13 @@ fn decode_dependency(dependency: DependencyDocument) -> Result<PlanDependency, P
 /// Returns `InvalidResponse` for invalid, duplicate-key or over-depth JSON.
 pub fn parse_unique_json(body: &[u8], max_depth: usize) -> Result<Value, PlannerPortFailure> {
     if !json_depth_within(body, max_depth) {
-        return Err(PlannerPortFailure::InvalidResponse);
+        return Err(PlannerPortFailure::InvalidResponse(
+            ResponseDefect::Unclassified,
+        ));
     }
     serde_json::from_slice::<UniqueJsonValue>(body)
         .map(|value| value.0)
-        .map_err(|_| PlannerPortFailure::InvalidResponse)
+        .map_err(|_| PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified))
 }
 
 /// Insert the closers implied by each mismatched `}` or `]` (ADR-0068).
@@ -2738,7 +2897,12 @@ mod tests {
                         );
                         let decoded = planner.decode_proposal(&response(&plan.to_string(), "stop"));
                         if count == 0 || count > limit.max_steps() {
-                            assert!(matches!(decoded, Err(PlannerPortFailure::InvalidResponse)));
+                            assert!(matches!(
+                                decoded,
+                                Err(PlannerPortFailure::InvalidResponse(
+                                    ResponseDefect::Unclassified
+                                ))
+                            ));
                         } else {
                             assert!(
                                 matches!(decoded, Ok(PlanProposal::Plan { steps }) if steps.len() == count)
@@ -3029,7 +3193,12 @@ mod tests {
         other["key"] = json!("other");
         other["capability"]["capabilityId"] = json!("xgeny.process/execute");
         mixed["steps"].as_array_mut().unwrap().push(other);
-        assert_eq!(decode(&mixed), Err(PlannerPortFailure::InvalidResponse));
+        assert_eq!(
+            decode(&mixed),
+            Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::StepShape
+            ))
+        );
         let duplicate = plan
             .to_string()
             .replace("\"value\":1", "\"value\":1,\"value\":2");
@@ -3041,7 +3210,9 @@ mod tests {
                 64,
                 true,
             ),
-            Err(PlannerPortFailure::InvalidResponse)
+            Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::JsonSyntax
+            ))
         );
         let mut deep = json!({});
         for _ in 0..65 {
@@ -3049,7 +3220,12 @@ mod tests {
         }
         let mut too_deep = plan.clone();
         too_deep["steps"][0]["arguments"]["jsonContent"] = deep;
-        assert_eq!(decode(&too_deep), Err(PlannerPortFailure::InvalidResponse));
+        assert_eq!(
+            decode(&too_deep),
+            Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified
+            ))
+        );
         assert_eq!(
             decode_chat_response_with_codec(
                 &response(&plan.to_string(), "stop"),
@@ -3058,7 +3234,9 @@ mod tests {
                 64,
                 true,
             ),
-            Err(PlannerPortFailure::InvalidResponse)
+            Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::ResponseTooLarge
+            ))
         );
         assert_eq!(
             decode_chat_response_with_codec(
@@ -3575,10 +3753,14 @@ mod tests {
         let duplicate = r#"{"formatVersion":1,"kind":"completion_candidate","steps":[],"summary":"one","summary":"two"}"#;
         let unknown = r#"{"formatVersion":1,"kind":"completion_candidate","steps":[],"summary":"done","extra":true}"#;
         let fenced = "```json\n{\"formatVersion\":1}\n```";
-        for content in [duplicate, unknown, fenced] {
+        for (content, defect) in [
+            (duplicate, ResponseDefect::JsonSyntax),
+            (unknown, ResponseDefect::EnvelopeUnknownField),
+            (fenced, ResponseDefect::NotJson),
+        ] {
             assert_eq!(
                 decode_chat_response(&response(content, "stop"), MODEL, 256 * 1024, 64),
-                Err(PlannerPortFailure::InvalidResponse)
+                Err(PlannerPortFailure::InvalidResponse(defect))
             );
         }
         assert_eq!(
@@ -3587,7 +3769,9 @@ mod tests {
         );
         assert_eq!(
             decode_chat_response(&response(&valid_plan(), "stop"), MODEL, 8, 64),
-            Err(PlannerPortFailure::InvalidResponse)
+            Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::ResponseTooLarge
+            ))
         );
         let deep = format!(
             "{{\"formatVersion\":1,\"kind\":\"plan\",\"steps\":[],\"summary\":\"\",\"x\":{}}}",
@@ -3595,7 +3779,9 @@ mod tests {
         );
         assert_eq!(
             decode_chat_response(&response(&deep, "stop"), MODEL, 256 * 1024, 64),
-            Err(PlannerPortFailure::InvalidResponse)
+            Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified
+            ))
         );
     }
 
@@ -3618,18 +3804,21 @@ mod tests {
 
     #[test]
     fn closers_are_not_invented_for_truncated_or_unmatched_json() {
-        for content in [
+        for (content, defect) in [
             // still open at the end: truncation is never completed
-            r#"{"formatVersion":1,"kind":"plan","steps":[{"key":"a""#,
+            (
+                r#"{"formatVersion":1,"kind":"plan","steps":[{"key":"a""#,
+                ResponseDefect::JsonTruncated,
+            ),
             // a closer with no matching open container
-            r#"{"formatVersion":1}]"#,
+            (r#"{"formatVersion":1}]"#, ResponseDefect::JsonSyntax),
             // the extra closer after a full object
-            r#"{"steps":[{"a":1}]}}"#,
+            (r#"{"steps":[{"a":1}]}}"#, ResponseDefect::JsonSyntax),
         ] {
             assert_eq!(rebalance_json_closers(content), None, "{content}");
             assert_eq!(
                 decode_chat_response(&response(content, "stop"), MODEL, 256 * 1024, 64),
-                Err(PlannerPortFailure::InvalidResponse)
+                Err(PlannerPortFailure::InvalidResponse(defect))
             );
         }
         // brackets inside strings never count
@@ -3654,7 +3843,9 @@ mod tests {
         for body in [no_choices, two_choices] {
             assert_eq!(
                 decode_chat_response(&body, MODEL, 256 * 1024, 64),
-                Err(PlannerPortFailure::InvalidResponse)
+                Err(PlannerPortFailure::InvalidResponse(
+                    ResponseDefect::Unclassified
+                ))
             );
         }
 
@@ -3683,7 +3874,9 @@ mod tests {
         for body in [wrong_model, legacy_function_call] {
             assert_eq!(
                 decode_chat_response(&body, MODEL, 256 * 1024, 64),
-                Err(PlannerPortFailure::InvalidResponse)
+                Err(PlannerPortFailure::InvalidResponse(
+                    ResponseDefect::Unclassified
+                ))
             );
         }
     }
@@ -3735,7 +3928,12 @@ mod tests {
             max_response_bytes: 4,
         });
         server.join().expect("server should finish");
-        assert_eq!(result, Err(PlannerPortFailure::InvalidResponse));
+        assert_eq!(
+            result,
+            Err(PlannerPortFailure::InvalidResponse(
+                ResponseDefect::Unclassified
+            ))
+        );
     }
 
     #[test]
@@ -4540,6 +4738,110 @@ mod tests {
                 .with_completion_schema(reordered)
                 .unwrap()
                 .request_profile_digest()
+        );
+    }
+
+    fn defect_of(content: &str) -> ResponseDefect {
+        let body = serde_json::to_vec(&json!({
+            "model": MODEL,
+            "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content}}],
+        }))
+        .unwrap();
+        match decode_chat_response(
+            &body,
+            MODEL,
+            DEFAULT_MAX_PROPOSAL_BYTES,
+            DEFAULT_MAX_JSON_DEPTH,
+        ) {
+            Err(PlannerPortFailure::InvalidResponse(defect)) => defect,
+            other => panic!("expected an invalid response, got {other:?}"),
+        }
+    }
+
+    const STEP: &str = r#""key":"run","objective":"Run it","dependsOn":[],"capability":{"capabilityId":"xgeny.process/execute","contractVersion":"1.0.0"},"arguments":{"args":["-c","echo hi"]}"#;
+
+    #[test]
+    fn json_text_defects_are_classified_where_the_parser_stopped() {
+        let plan = |arg: &str| {
+            format!(
+                r#"{{"formatVersion":1,"kind":"plan","steps":[{{"key":"run","objective":"Run","dependsOn":[],"capability":{{"capabilityId":"xgeny.process/execute","contractVersion":"1.0.0"}},"arguments":{{"args":["-c","{arg}"]}}}}],"summary":""}}"#
+            )
+        };
+        assert_eq!(
+            defect_of(&plan("cat <<EOF\nx\nEOF")),
+            ResponseDefect::JsonControlCharacter
+        );
+        assert_eq!(
+            defect_of(&plan("grep '\\d+' f")),
+            ResponseDefect::JsonInvalidEscape
+        );
+        assert_eq!(
+            defect_of(&plan("print(\"hi\")")),
+            ResponseDefect::JsonSyntax
+        );
+        // An unescaped quote ends the string early; a later raw newline is not the cause.
+        assert_eq!(
+            defect_of(&plan("print(\"a\nb\")")),
+            ResponseDefect::JsonSyntax
+        );
+        assert_eq!(
+            defect_of(&plan("echo")[..60]),
+            ResponseDefect::JsonTruncated
+        );
+        assert_eq!(
+            defect_of("This request was blocked."),
+            ResponseDefect::NotJson
+        );
+        assert_eq!(defect_of("```json\n{}\n```"), ResponseDefect::NotJson);
+        assert_eq!(defect_of(r#"{"a":1,"a":2}"#), ResponseDefect::JsonSyntax);
+    }
+
+    #[test]
+    fn envelope_defects_name_the_broken_part_of_the_contract() {
+        assert_eq!(
+            defect_of(&format!(
+                r#"{{"formatVersion":1,"kind":"plan",{STEP},"summary":""}}"#
+            )),
+            ResponseDefect::StepFieldsAtTopLevel
+        );
+        assert_eq!(
+            defect_of(&format!("{{{STEP}}}")),
+            ResponseDefect::StepFieldsAtTopLevel
+        );
+        assert_eq!(
+            defect_of(&format!(
+                r#"{{"formatVersion":1,"kind":"plan","steps":[{{{STEP}}}]}}"#
+            )),
+            ResponseDefect::EnvelopeMissingField
+        );
+        assert_eq!(
+            defect_of(&format!(
+                r#"{{"formatVersion":1,"kind":"plan","steps":[{{{STEP}}}],"summary":"","note":1}}"#
+            )),
+            ResponseDefect::EnvelopeUnknownField
+        );
+        assert_eq!(
+            defect_of(&format!(
+                r#"{{"formatVersion":1,"kind":"plan","steps":[{{{STEP},"why":1}}],"summary":""}}"#
+            )),
+            ResponseDefect::StepShape
+        );
+        assert_eq!(
+            defect_of(r#"{"formatVersion":1,"kind":"finish","steps":[],"summary":"done"}"#),
+            ResponseDefect::KindShape
+        );
+        assert_eq!(
+            defect_of(&format!(
+                r#"{{"formatVersion":1,"kind":"plan","steps":[{{{STEP}}}],"summary":"x"}}"#
+            )),
+            ResponseDefect::KindShape
+        );
+        assert_eq!(
+            defect_of(
+                r#"{"formatVersion":1,"kind":"completion_candidate","steps":[],"summary":""}"#
+            ),
+            ResponseDefect::KindShape
         );
     }
 }

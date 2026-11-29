@@ -17,7 +17,7 @@ use xgen_runtime::{
     AgentLoop, AgentLoopError, AgentLoopQuiescence, AgentLoopTick, EventFactory, EventFactoryError,
     EventMetadata, PlanDependency, PlanMaterializationRequest, PlanMaterializer,
     PlanMaterializerFailure, PlanProposal, PlannerCallRequest, PlannerPort, PlannerPortFailure,
-    ProposalRejection, ProposedPlanStep, RunLease,
+    ProposalRejection, ProposedPlanStep, ResponseDefect, RunLease,
 };
 use xgen_workgraph::{
     AgentLoopBudget, AgentLoopState, CompletionOutputRecord, ContinuationAction, EventRecord,
@@ -613,6 +613,7 @@ impl RunStore for StalePlanOutcomeStore {
                     settlement: ModelCallSettlement::Rejected {
                         reason: ModelCallRejectionReason::PlannerInvalidResponse,
                         proposal: None,
+                        response_defect: None,
                     },
                 },
             };
@@ -1452,7 +1453,9 @@ fn invalid_provider_response_is_durably_rejected_without_an_accepted_turn() {
     create_run(&mut store, run_id);
     let agent_loop = configure(&mut store, run_id, &loop_budget);
     let before = store.load_current().unwrap().unwrap();
-    let mut planner = ScriptedPlanner::failing(PlannerPortFailure::InvalidResponse);
+    let mut planner = ScriptedPlanner::failing(PlannerPortFailure::InvalidResponse(
+        ResponseDefect::Unclassified,
+    ));
     let tick = agent_loop
         .tick(
             &mut store,
@@ -1467,7 +1470,7 @@ fn invalid_provider_response_is_durably_rejected_without_an_accepted_turn() {
     assert!(matches!(
         tick,
         AgentLoopTick::PlannerUnavailable {
-            failure: PlannerPortFailure::InvalidResponse,
+            failure: PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified),
             ..
         }
     ));
@@ -3036,7 +3039,7 @@ fn model_call_budget_is_independent_from_accepted_turn_budget() {
     let agent_loop = configure_instance(&mut store, run_id, agent_loop);
 
     for failure in [
-        PlannerPortFailure::InvalidResponse,
+        PlannerPortFailure::InvalidResponse(ResponseDefect::Unclassified),
         PlannerPortFailure::ProviderLimit,
         PlannerPortFailure::ProviderRejected,
     ] {
@@ -3171,7 +3174,9 @@ fn known_failure_settlement_head_conflict_closes_the_call_as_stale() {
     let mut store = OutcomeConflictStore::new(OutcomeConflictTarget::Settled);
     create_run(&mut store, run_id);
     let agent_loop = configure(&mut store, run_id, &loop_budget);
-    let mut planner = ScriptedPlanner::failing(PlannerPortFailure::InvalidResponse);
+    let mut planner = ScriptedPlanner::failing(PlannerPortFailure::InvalidResponse(
+        ResponseDefect::Unclassified,
+    ));
     let outcome = agent_loop
         .tick(
             &mut store,

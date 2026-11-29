@@ -612,7 +612,8 @@ impl RunDriver {
                     // is usually a rare runaway repetition that a fresh sample avoids (ADR-0073).
                     if matches!(
                         failure,
-                        PlannerPortFailure::InvalidResponse | PlannerPortFailure::OutputTruncated
+                        PlannerPortFailure::InvalidResponse(_)
+                            | PlannerPortFailure::OutputTruncated
                     ) && rejected_responses_in_a_row < MAX_REJECTED_RESPONSE_RETRIES
                     {
                         rejected_responses_in_a_row += 1;

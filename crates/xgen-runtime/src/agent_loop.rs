@@ -16,7 +16,7 @@ use xgen_workgraph::{
     ModelCallRejectionReason, ModelCallReservation, ModelCallSettlement, ModelCallStatus,
     ModelCallUnknownReason, PlannedExecutionProfile, PlannedInvocationMaterialRecord,
     PlannedInvocationSpec, PlanningContractError, ProposalRejectionCode,
-    ReconstructableMaterialReference, RunEvent, RunEventBody, RunState, StepStatus,
+    ReconstructableMaterialReference, ResponseDefect, RunEvent, RunEventBody, RunState, StepStatus,
     ToolOutputRecord, WorkFrontier, dependency_release_block_reason, derive_frontier,
     receipt_releases_dependency, validate_completion_summary_candidate,
 };
@@ -501,6 +501,8 @@ struct PreviousResponseRejection {
     reason: ModelCallRejectionReason,
     #[serde(skip_serializing_if = "Option::is_none")]
     proposal_rejection: Option<ProposalRejectionCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_defect: Option<ResponseDefect>,
     meaning: &'static str,
 }
 
@@ -509,7 +511,77 @@ impl PreviousResponseRejection {
         Self {
             reason: feedback.reason,
             proposal_rejection: feedback.proposal,
-            meaning: rejection_meaning(feedback.reason, feedback.proposal),
+            response_defect: feedback.response_defect,
+            meaning: match (feedback.reason, feedback.response_defect) {
+                (ModelCallRejectionReason::PlannerInvalidResponse, Some(defect)) => {
+                    response_defect_meaning(defect)
+                }
+                _ => rejection_meaning(feedback.reason, feedback.proposal),
+            },
+        }
+    }
+}
+
+/// Fixed statement of which part of the response contract a discarded response broke (ADR-0098).
+/// Names contract fields only; never echoes the response.
+const fn response_defect_meaning(defect: ResponseDefect) -> &'static str {
+    match defect {
+        ResponseDefect::NotJson => {
+            "The previous response was discarded: it was not a single JSON object. Return only \
+             the JSON object, with no prose or Markdown around it. Nothing was changed."
+        }
+        ResponseDefect::JsonControlCharacter => {
+            "The previous response was discarded: a JSON string contained a raw line break, tab \
+             or other control character. Inside strings write them as \\n, \\t or \\uXXXX. \
+             Nothing was changed."
+        }
+        ResponseDefect::JsonInvalidEscape => {
+            "The previous response was discarded: a JSON string contained a backslash escape \
+             that JSON does not define. Write a literal backslash as \\\\. Nothing was changed."
+        }
+        ResponseDefect::JsonTruncated => {
+            "The previous response was discarded: the JSON ended before every string, object \
+             and array was closed. Return a complete object. Nothing was changed."
+        }
+        ResponseDefect::JsonSyntax => {
+            "The previous response was discarded: it was not valid JSON. A common cause is a \
+             double quote inside a string that is not written as \\\". Long multi-line text in \
+             one string makes this more likely. Nothing was changed."
+        }
+        ResponseDefect::EnvelopeMissingField => {
+            "The previous response was discarded: the top-level object needs exactly \
+             formatVersion, kind, steps and summary, and one was missing. Nothing was changed."
+        }
+        ResponseDefect::EnvelopeUnknownField => {
+            "The previous response was discarded: the top-level object had a field other than \
+             formatVersion, kind, steps and summary. Nothing was changed."
+        }
+        ResponseDefect::StepFieldsAtTopLevel => {
+            "The previous response was discarded: Step fields (key, objective, dependsOn, \
+             capability, arguments) were written at the top level. Put each Step object inside \
+             the steps array of the top-level object with formatVersion, kind, steps and \
+             summary. Nothing was changed."
+        }
+        ResponseDefect::StepShape => {
+            "The previous response was discarded: a Step or dependency did not match the \
+             contract. A Step has exactly key, objective, dependsOn, capability and arguments; a \
+             dependency has kind, stepId and key. Nothing was changed."
+        }
+        ResponseDefect::KindShape => {
+            "The previous response was discarded: formatVersion must be 1, kind plan needs Steps \
+             and an empty summary, and a candidate kind needs no Steps and a non-empty summary. \
+             Nothing was changed."
+        }
+        ResponseDefect::ResponseTooLarge => {
+            "The previous response was discarded: it was larger than the response size limit. \
+             Propose fewer or smaller Steps. Nothing was changed."
+        }
+        ResponseDefect::CompletionCheckFailed => {
+            "The previous response was discarded: its completion or response candidate failed a \
+             host completion check. Nothing was changed."
+        }
+        ResponseDefect::Unclassified => {
+            rejection_meaning(ModelCallRejectionReason::PlannerInvalidResponse, None)
         }
     }
 }
@@ -857,8 +929,9 @@ pub enum PlannerPortFailure {
     Timeout,
     #[error("planner is unavailable")]
     Unavailable,
+    /// The response broke the response contract; the defect class is journaled (ADR-0098).
     #[error("planner response could not be decoded")]
-    InvalidResponse,
+    InvalidResponse(ResponseDefect),
     #[error("planner request exceeded provider limits")]
     ProviderLimit,
     #[error("planner request is too large")]
@@ -1963,14 +2036,15 @@ impl AgentLoop {
                 ),
                 ModelCallConflictIntent::MarkUnknown(ModelCallUnknownReason::TransportUnavailable),
             ),
-            PlannerPortFailure::InvalidResponse => (
-                append_model_call_rejection(
+            PlannerPortFailure::InvalidResponse(defect) => (
+                append_model_call_rejection_with_defect(
                     store,
                     events,
                     reserved_state,
                     call_id,
                     ModelCallRejectionReason::PlannerInvalidResponse,
                     None,
+                    Some(defect),
                 ),
                 ModelCallConflictIntent::RejectStale,
             ),
@@ -2173,12 +2247,32 @@ where
     S: RunStore,
     F: EventFactory,
 {
+    append_model_call_rejection_with_defect(store, events, state, call_id, reason, proposal, None)
+}
+
+fn append_model_call_rejection_with_defect<S, F>(
+    store: &mut S,
+    events: &mut F,
+    state: &RunState,
+    call_id: &str,
+    reason: ModelCallRejectionReason,
+    proposal: Option<ProposalRejectionCode>,
+    response_defect: Option<ResponseDefect>,
+) -> Result<xgen_local_store::Commit, AgentLoopError>
+where
+    S: RunStore,
+    F: EventFactory,
+{
     let event = create_event(
         events,
         state,
         RunEventBody::ModelCallSettled {
             call_id: call_id.to_owned(),
-            settlement: ModelCallSettlement::Rejected { reason, proposal },
+            settlement: ModelCallSettlement::Rejected {
+                reason,
+                proposal,
+                response_defect,
+            },
         },
     )?;
     Ok(store.append(ExpectedHead::from_state(state), event)?)

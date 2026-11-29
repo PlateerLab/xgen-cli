@@ -1328,6 +1328,7 @@ fn require_workspace_completion(output: &Output, state_root: &Path) {
                         ModelCallSettlement::Rejected {
                             reason,
                             proposal: None,
+                            ..
                         },
                     ..
                 } = record.event.body
