@@ -12,6 +12,7 @@ Environment (host side, read when the agent is constructed):
     XGEN_BENCH_TURNS     --max-model-turns (default 96)
     XGEN_BENCH_SHELL     "1" adds bash/sh to the executable catalog (default 1)
     XGEN_BENCH_RESUMES   `xgen resume` attempts after a recovery stop (exit 30, default 5)
+    XGEN_BENCH_PROMPT_LIMIT  XGEN_OPENAI_MAX_PROMPT_BYTES inside the container (ADR-0097 builds)
 
 The model endpoint is the host agy bridge (agy_bridge.py). xgen accepts plain HTTP
 only for loopback, so the forwarder relays 127.0.0.1:<port> to the container's
@@ -40,6 +41,7 @@ class XgenAgent(BaseAgent):
         self.turns = int(os.environ.get("XGEN_BENCH_TURNS", "96"))
         self.shell = os.environ.get("XGEN_BENCH_SHELL", "1") == "1"
         self.resumes = int(os.environ.get("XGEN_BENCH_RESUMES", "5"))
+        self.prompt_limit = os.environ.get("XGEN_BENCH_PROMPT_LIMIT", "")
 
     @staticmethod
     def name() -> str:
@@ -65,7 +67,7 @@ class XgenAgent(BaseAgent):
         await environment.upload_file(Path(__file__).with_name("xgen_run.sh"), f"{logs}/xgen_run.sh")
         script = " ".join(shlex.quote(str(a)) for a in (
             "bash", f"{logs}/xgen_run.sh", BIN_DIR, logs, self.port, model, self.turns,
-            int(self.shell), self.resumes))
+            int(self.shell), self.resumes, self.prompt_limit))
         started = time.time()
         result = await environment.exec(script)
         (Path(self.logs_dir) / "timing.txt").write_text(
