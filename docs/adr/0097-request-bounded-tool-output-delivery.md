@@ -1,7 +1,7 @@
 # ADR-0097: 요청 한도 안에서 도구 출력 전달하기
 
 - 날짜: 2026-11-29
-- 상태: 제안(사용자 검토 대기). 구현 전.
+- 상태: 1단계 구현(2026-11-29). 실측 진행 중. 2단계는 측정 뒤 별도 결정.
 - 변경 분류: 범용 planning context. 특정 과업·언어·모델 규칙 없음.
 - protocol·journal 변경: 없음. 한도 안의 요청은 바이트가 그대로다. 한도를 넘던 요청만 바뀐다.
 
@@ -44,11 +44,12 @@ ADR-0069는 나중에 바뀐 자원의 옛 관찰을 숨겼다가 held-out에서
 ### 1단계: 한도를 한 곳에서 정하고, 넘칠 때만 오래된 출력 본문을 생략
 
 1. **예산의 단일 출처.** Planner port가 한 요청에 담을 수 있는 최대 바이트를 알린다.
-   - HTTP: 기존 `max_request_bytes`
-   - agy: prompt 한도 100,000바이트
-   - context builder는 `min(manifest max_context_bytes, port 한도 − 고정 overhead)`를 예산으로 쓴다.
-   - overhead는 system prompt, 요청 envelope(`callId`, `requestDigest` 등), agy 머리말·맺음말이다. 실제 직렬화
-     크기로 계산하고, 상수로 어림하지 않는다.
+   - agy: transport의 prompt 한도(Unix 100,000바이트)
+   - HTTP: 기본은 알리지 않는다(요청 1 MiB가 예산 512 KiB보다 커서 지금처럼 동작). Context window가 작은
+     model이나 앞단 gateway가 있으면 `XGEN_OPENAI_MAX_PROMPT_BYTES`(16 KiB~1 MiB, 범위 밖이면 설정 오류)로 알린다.
+   - Planner는 `prompt 한도 − system prompt 실제 길이 − envelope 여유 2,048바이트`를 port 한도로 낸다.
+     Envelope(`callId`, `requestDigest`, agy 머리말·맺음말)는 수백 바이트라 고정 여유로 둔다.
+   - context builder는 `min(manifest max_context_bytes, MAX_PLANNING_CONTEXT_BYTES, port 한도)`를 예산으로 쓴다.
 2. **넘칠 때만 생략.** `toolOutputs`·`steps`·`capabilities`를 모두 넣어 예산 안이면 지금과 바이트가 같다. 넘치면:
    - 가장 오래된 출력부터 본문(`output`)을 빼고 stub을 남긴다.
    - stub 필드: `stepId`, `capability`, `outputDigest`, `canonicalSizeBytes`, `elided: true`, 고정 문장
@@ -56,10 +57,12 @@ ADR-0069는 나중에 바뀐 자원의 옛 관찰을 숨겼다가 held-out에서
      its current content.")
    - 최근 출력 3개는 생략하지 않는다.
    - 출력을 다 줄여도 넘치면 기존 `steps`·`capabilities` packing으로 넘어간다. 그래도 넘치면 지금처럼 거절한다.
-3. **prefix cache.** 생략은 앞쪽 항목을 바꾼다(ADR-0036, 0072). 한 번 넘칠 때 예산의 75%까지 내려 생략한다.
-   그러면 다음 여러 호출 동안 앞부분이 그대로라 cache를 다시 쓴다.
+3. **prefix cache.** 생략은 앞쪽 항목을 바꾼다(ADR-0036, 0072). 넘친 양을 예산의 1/4 단위로 올림해 그만큼
+   생략한다. 넘친 양이 같은 1/4 구간에 있는 동안 생략되는 앞부분이 같아서 cache를 다시 쓴다.
 4. **journal·Receipt.** 원문은 journal과 tool_outputs 저장소에 그대로 있다. 생략은 모델에 보내는 view에서만
    일어난다. context digest는 실제로 보낸 payload의 digest다.
+5. **resume.** 한도는 request profile digest에 넣지 않는다. Run 중간에 한도를 바꾸면 그 뒤 요청의 생략 범위만
+   달라지고, 이미 settle된 호출에는 영향이 없다.
 
 ### 2단계(실험, 1단계 측정 뒤 별도 결정): 생략 순서
 

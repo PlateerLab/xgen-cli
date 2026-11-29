@@ -169,6 +169,9 @@ impl PlannerPort for ReceiptReportPlanner {
     fn request_profile_digest(&self) -> &str {
         self.inner.request_profile_digest()
     }
+    fn max_context_bytes(&self) -> Option<u64> {
+        self.inner.max_context_bytes()
+    }
     fn plan(
         &mut self,
         request: &PlannerCallRequest<'_>,

@@ -217,7 +217,9 @@ fn settings(workspace: &str) -> Value {
         "allowNonWorkspaceAccess":false,"disableSlashCommands":true,"useG1Credits":false,"notifications":false,
         "permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}})
 }
-fn prompt_limit() -> usize {
+/// Largest prompt agy accepts through `-p` (the OS per-argument limit on Unix); larger prompts
+/// fail as `request_too_large`, so the planner fits its context below it (ADR-0097).
+pub(crate) fn prompt_limit() -> usize {
     if cfg!(windows) { 24_000 } else { 100_000 }
 }
 

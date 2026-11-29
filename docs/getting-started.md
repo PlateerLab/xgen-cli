@@ -226,6 +226,10 @@ Planner 호출의 wall-clock 예산과 출력 token 예산은 프로필 설정�
 profile에 묶이므로 Run 시작 뒤 프로필에서 바꾸면 그 Run의 resume은 `configuration_mismatch`로
 닫힌다.
 
+Context window가 작은 model이나 요청 크기 제한이 있는 gateway는 `XGEN_OPENAI_MAX_PROMPT_BYTES`(16 KiB~1 MiB)로
+한 요청의 prompt 바이트 상한을 알린다. Planning context가 이 상한을 넘을 때만 오래된 도구 출력 본문을 생략하고
+stub을 남긴다(ADR-0097). 상한 안의 요청은 바뀌지 않는다. agy transport는 자체 prompt 한도를 쓴다.
+
 ```bash
 xgen model setup --name qwen38 --base-url http://127.0.0.1:11434/v1 \
   --model qwen3.8:27b-q4_K_M --inference-timeout 300 --max-output-tokens 1024
