@@ -469,14 +469,30 @@ fn observe(line: &[u8], model: &str) -> Result<(), PlannerPortFailure> {
         return Err(PlannerPortFailure::Unavailable);
     }
     let step = &event["step_update"];
-    if step["step_type"] == "tool"
-        || step.get("tool_info").is_some_and(|v| !v.is_null())
-        || step.get("subagent_info").is_some_and(|v| !v.is_null())
+    if step.get("subagent_info").is_some_and(|v| !v.is_null()) {
+        eprintln!("XGEN_AGY code=native_tool_observed");
+        return Err(PlannerPortFailure::Unavailable);
+    }
+    if (step["step_type"] == "tool" || step.get("tool_info").is_some_and(|v| !v.is_null()))
+        && !task_listing(step)
     {
         eprintln!("XGEN_AGY code=native_tool_observed");
         return Err(PlannerPortFailure::Unavailable);
     }
     Ok(())
+}
+/// agy runs its built-in `manage_task` even for the tool-less planner-only agent: neither the
+/// agent's `tools: []`/`disabledTools` nor a `manage_task(*)` deny rule stops it (agy 1.5.18,
+/// ADR-0096). Its `list` action is accepted because the settings deny every tool that could
+/// start a background task, so there is nothing to list; any other action or tool still fails.
+fn task_listing(step: &Value) -> bool {
+    let info = &step["tool_info"];
+    let named = |value: &Value| value.is_null() || value == "manage_task";
+    info["name"] == "manage_task"
+        && named(&step["tool_name"])
+        && info["parameters"].as_object().is_some_and(|parameters| {
+            parameters.len() == 1 && parameters.get("Action") == Some(&json!("list"))
+        })
 }
 struct Packet {
     stdout: bool,
@@ -791,5 +807,36 @@ mod tests {
             assert!(observe(&serde_json::to_vec(&value).unwrap(), DEFAULT_MODEL).is_err());
         }
         assert!(observe(br#"{"event":"init","event":"result"}"#, DEFAULT_MODEL).is_err());
+    }
+
+    #[test]
+    fn only_listing_background_tasks_is_tolerated() {
+        // Shapes recorded from agy 1.5.18 stream-json (ACTIVE then DONE with output).
+        for value in [
+            json!({"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE",
+                "tool_name":"manage_task","tool_info":{"name":"manage_task","parameters":{"Action":"list"}}}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","state":"DONE",
+                "tool_name":"manage_task","tool_info":{"name":"manage_task","parameters":{"Action":"list"},
+                "output":"No background tasks are currently running."}}}),
+        ] {
+            assert!(observe(&serde_json::to_vec(&value).unwrap(), DEFAULT_MODEL).is_ok());
+        }
+        for value in [
+            json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task",
+                "tool_info":{"name":"manage_task","parameters":{"Action":"kill","TaskId":"1"}}}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task",
+                "tool_info":{"name":"manage_task","parameters":{"Action":"send_input"}}}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task",
+                "tool_info":{"name":"manage_task","parameters":{"Action":"list","TaskId":"1"}}}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task",
+                "tool_info":{"name":"manage_task"}}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command",
+                "tool_info":{"name":"manage_task","parameters":{"Action":"list"}}}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task"}}),
+            json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task",
+                "tool_info":{"name":"manage_task","parameters":{"Action":"list"}},"subagent_info":{}}}),
+        ] {
+            assert!(observe(&serde_json::to_vec(&value).unwrap(), DEFAULT_MODEL).is_err());
+        }
     }
 }

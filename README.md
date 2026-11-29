@@ -205,6 +205,7 @@ durable completion에 저장해. 기존 기본 출력은 유지해.
 - [ADR-0046: XGEN 이름 통일과 기존 저장 데이터 호환](docs/adr/0046-xgen-public-name-and-storage-compatibility.md)
 - [ADR-0034: npm granular token 게시와 provenance 분리](docs/adr/0034-npm-token-publishing-policy.md)
 - [ADR-0095: npm trusted publishing(OIDC) 게시](docs/adr/0095-npm-trusted-publishing.md)
+- [ADR-0096: agy 내장 manage_task의 목록 조회 허용](docs/adr/0096-agy-task-listing-tolerance.md)
 
 ## 개발 및 검증
 
